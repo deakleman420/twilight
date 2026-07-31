@@ -1317,7 +1317,7 @@ static void trimming(view_class* param_0, view_port_class* param_1) {
         #if TARGET_PC
         f32 sc_top = param_1->scissor.y_orig;
         f32 sc_bottom = sc_top + param_1->scissor.height;
-        
+
         f32 sc_left = 0.0f;
         f32 sc_right = param_1->width;
 
@@ -1486,7 +1486,7 @@ void mDoGph_gInf_c::bloom_c::draw2() {
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_S8, 0);
 
     // Set up viewports for our pyramid.
-    enum { MaxDivNum = 10 };
+    enum { MaxDivNum = 14 };
     enum {
         Pass0,
         FinalPass,
@@ -1614,22 +1614,8 @@ void mDoGph_gInf_c::bloom_c::draw2() {
         GXTexObj* texPass0 = divCopyTex(Pass0, 2);
         GXLoadTexObj(texPass0, GX_TEXMAP0);
 
-        f32 blurScale = mBlureSize * ((448.0f / height) / 6400.0f);
-
         // Setup blur filter TEV.
         GXSetNumTexGens(8);
-
-        u32 texMtxID = GX_TEXMTX0;
-        int angle = 0;
-        for (int texCoord = (int)GX_TEXCOORD0; texCoord < (int)GX_MAX_TEXCOORD; texCoord++) {
-            GXSetTexCoordGen((GXTexCoordID)texCoord, GX_TG_MTX2x4, GX_TG_TEX0, texMtxID);
-            mDoMtx_stack_c::transS((blurScale * cM_scos(angle)) * getInvScale(),
-                                   blurScale * cM_ssin(angle), 0.0f);
-            GXLoadTexMtxImm(mDoMtx_stack_c::get(), texMtxID, GX_MTX2x4);
-            texMtxID += 3;
-            angle += 0x2000;
-        }
-
         GXSetNumTevStages(8);
         for (int stage = 0; stage < 8; stage++) {
             GXTevStageID tevStage = (GXTevStageID)stage;
@@ -1642,19 +1628,49 @@ void mDoGph_gInf_c::bloom_c::draw2() {
 
         // Successively downsample and apply blurs.
         static int divStart = 2;
-        static int divNum = 6; // inclusive
+
+        int divNum = 6; // inclusive
+        while (divNum < MaxDivNum - 1 && divRects[divNum].h > 8) {
+            divNum++;
+        }
+
+        // Originally mBlureSize would be used to set the sample spread. But since this is a blur pyramid,
+        // changing the sample spread introduces artifacts. Fortunately, we compute multiple levels of blur
+        // anyway through the downsampling and upsampling process. We can convert the spread to change
+        // the blend weight of later (wider blur) layers in the pyramid, producing the same effect
+        // but with some nice high-resolution hot spots.
+        // However, to match the original bloom intensity, we must also lower the brightness of the bloom
+        // as the bloom gets wider, otherwise the bloom becomes too bright.
+        float sizeFactor = std::clamp(static_cast<float>(mBlureSize) / 255.0f, 0.0f, 1.0f);
+        float ratioFactor = std::clamp(static_cast<float>(mBlureRatio) / 255.0f, 0.0f, 1.0f);
+        float densityFalloff = 1.0f / (1.0f + (sizeFactor * 1.5f));
 
         // The original mBlureRatio is multiplied into each sample, of which there are 8 samples originally.
         // This is applied over two passes, the second one with an alpha of 25%; however, the clipping that this introduces is a bit integral to the look,
         // so we do the same thing, letting it clip.
-        float brightnessF32 = (mBlureRatio * 16 / 255.0f);
+        float userMult = dusk::getSettings().game.bloomMultiplier.getValue();
+        float brightnessF32 = (mBlureRatio * userMult * densityFalloff * 16.0f / 255.0f);
 
         // Distribute the brightness through the total number of passes.
         f32 totalNumPasses = (divNum - divStart + 1);
         float brightnessPerPass = 255.0f * powf(brightnessF32, 1.0f / totalNumPasses);
+        brightnessPerPass *= 1.0f + (static_cast<float>(mPoint) / 255.0f);
         GXSetTevColorS10(GX_TEVREG1, {0, 0, 0, s16(brightnessPerPass / 8)});
 
         for (int i = divStart; i < divNum; i++) {
+            f32 texelRadius = 1.5f;
+            f32 blurU = texelRadius / (f32)divRects[i].w;
+            f32 blurV = texelRadius / (f32)divRects[i].h;
+
+            u32 texMtxID = GX_TEXMTX0;
+            int angle = 0;
+            for (int texCoord = (int)GX_TEXCOORD0; texCoord < (int)GX_MAX_TEXCOORD; texCoord++) {
+                GXSetTexCoordGen((GXTexCoordID)texCoord, GX_TG_MTX2x4, GX_TG_TEX0, texMtxID);
+                mDoMtx_stack_c::transS(blurU * cM_scos(angle), blurV * cM_ssin(angle), 0.0f);
+                GXLoadTexMtxImm(mDoMtx_stack_c::get(), texMtxID, GX_MTX2x4);
+                texMtxID += 3;
+                angle += 0x2000;
+            }
             // Apply blur filter.
             divQuad(i);
 
@@ -1674,8 +1690,17 @@ void mDoGph_gInf_c::bloom_c::draw2() {
         GXSetTevColorS10(GX_TEVREG1, {0, 0, 0, s16(255)});
         GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
         GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_OR);
+
+        // N is the actual number of upsample passes happening at the current resolution
+        // D is the total decay factor we want over a baseline of 4 passes (1x resolution).
+        // Normalize the per-pass decay so that after N passes, the total weight matches the baseline.
+        int N = divNum - divStart;
+        if (N <= 0) N = 1;
+        float D = 0.33f + ratioFactor * sizeFactor * 0.66f;
+        float perPassDecay = powf(D, 4.0f / (f32)N);
+        float alpha = std::clamp(255.0f * perPassDecay, 0.0f, 255.0f);
+
         for (int i = divNum; i > divStart; i--) {
-            float alpha = 255.0f * powf(0.25f * dusk::getSettings().game.bloomMultiplier.getValue(), 1.0f / (i - divStart + 1));
             GXSetTevColorS10(GX_TEVREG0, {0, 0, 0, s16(alpha)});
 
             divCopySrc(i);
