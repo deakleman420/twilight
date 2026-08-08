@@ -636,6 +636,141 @@ first in-game frame. Projection matrices match the renderer's WebGPU clip conven
 Camera operators allow overriding the main camera. When an operator callback returns true, its values replace the camera
 state for the current frame. Register and unregister using `register_camera_operator` / `unregister_camera_operator`.
 
+### GamemodeService (`mods/svc/gamemode.h`)
+
+Allows a mod to register a gamemode that allows the game to designate one form of gameplay (named a gamemode). This
+is intended to allow large mods that change large amounts of game logic (such as a randomizer) to have explicit control
+over how the game will function at certain points. When a gamemode is registered via the service, it will add an entry
+to the pre-launch menu. When selected, the game will use a unique set of savefiles (designated by the `saveName` field) 
+to store save data while the gamemode is active. Any function pointers registered with the gamemode will be called by
+dusklight when their condition is met.
+
+Note: for any gamemode wishing to use the vanilla set of savefiles, use `gczelda2` as the save file name.
+
+```cpp
+// An example that shows registering a gamemode with function hooks that are scoped to the gamemode being active
+IMPORT_SERVICE(LogService, svc_log);
+IMPORT_SERVICE(HookService, svc_hook);
+IMPORT_SERVICE(GamemodeService, svc_gamemode);
+
+#define MY_GAMEMODE_ID "gamemodeid"
+
+
+static HookAction myFunctionHook(ModContext *ctx, void *args, void *, void *) {
+    // If we wish to have this hook only run while the gamemode is registered, we need to hook the function from the
+    // gamemode's onActivatedFunction, and uninstall the hook during the onDeactivatedFunction. An example is given below
+
+    return HOOK_CONTINUE;
+}
+
+DEFINE_HOOK(fopAcM_createItem, CreateItem);
+
+void onGamemodeActivated() {
+    // Setup the gamemode, Add any hooks that are gamemode specific
+    // Overlay any files that are gamemode specific
+    ModResult result = mods::hook_add_pre<CreateItem>(svc_hook, myFunctionHook);
+    if (result != MOD_OK) {
+        svc_log->error(mod_ctx, "failed to install hook to fopAcM_createItem");
+    }     
+}
+
+void onGamemodeDeactivated() {
+    // Uninstall any hooks that are gamemode specific
+    // Remove overlays to any files that are gamemode specific
+    ModResult result = mods::hook_uninstall<CreateItem>();
+    if (result != MOD_OK) {
+        svc_log->error(mod_ctx, "failed to uninstall CreateItem hook");
+    }   
+}
+
+void onSaveLoaded() {
+    // This function will be invoked by the game as a save is loaded
+}
+
+// Register the gamemode when the mod is initialized
+const GamemodeDesc gamemodeDesc = {
+    .gamemodeId = MY_GAMEMODE_ID,
+    .fullName = "Gamemode Name",
+    // The save name should be something that other gamemodes will not try to use, so appending your name to it
+    // is reccomended. Note: it is limited to 31 characters long
+    .saveName = "my-unique-save_developer-name",
+    .onActivatedFunction = onGamemodeActivated, // Called when the gamemode is selected on the prelaunch menu (or is launched)
+    .onDeactivatedFunction = onGamemodeDeactivated, // Called when the gamemode is deselected on the prelaunch menu (or the mod is disabled)
+    .onPlayFunction = nullptr, // Called when "Play" is pressed on the prelaunch menu
+    .onSaveLoadedFunction = onSaveLoaded, // Called when a save is loaded
+    .onNewSaveFunction = nullptr, // Called after a new savefile is created
+    .onNewSaveSelectFunction = nullptr, // Called while the flow before the file name select is ran (see below)
+    .onGameResetFunction = nullptr, // Called when the game is reset
+    .onTickFunction = nullptr, // Called every game tick while the gamemode is active
+};
+svc_gamemode->register_gamemode(mod_ctx, &gamemodeDesc);
+```
+
+Within the gamemode service, a gamemode can also request to load a UI for per-save file settings when the button to
+create a new file is pressed.
+
+```cpp
+#include "d/d_file_select.h" // Requires game feature
+IMPORT_SERVICE(GamemodeService, svc_gamemode);
+IMPORT_SERVICE(UiService, svc_ui);
+
+bool proceedUI = false;
+UiWindowHandle windowHandle;
+
+bool onNewSaveSelect(dFile_select_c *fileSelect) {
+    if (fileSelect->mGamemodeSaveStartBuildUi) {
+        proceedUI = false;
+        UiTabDesc tabs[1]{};
+
+        tabs[0].struct_size = sizeof(UiTabDesc);
+        tabs[0].title = "Play";
+        tabs[0].build = [](ModContext* ctx, UiWindowHandle, UiElementHandle leftPane, UiElementHandle rightPane, void*, ModError*) {
+            UiControlDesc desc = UI_CONTROL_DESC_INIT;
+            desc.kind = UI_CONTROL_BUTTON;
+            desc.label = "Play";
+            desc.help_rml = "Play Button";
+            desc.on_pressed = [](ModContext* ctx, void* userdata) {
+                proceedUI = true;
+                svc_ui->window_close(ctx, *static_cast<UiWindowHandle*>(userdata));
+            };
+            desc.user_data = &windowHandle;
+            svc_ui->pane_add_control(mod_ctx, leftPane, &desc, &windowHandle);
+            return MOD_OK;
+        };
+
+        UiWindowDesc desc = UI_WINDOW_DESC_INIT;
+        desc.tabs = tabs;
+        desc.tab_count = 1;
+        desc.user_data = fileSelect;
+        desc.on_closed = [](ModContext *, UiWindowHandle, void *userdata) {
+            dFile_select_c *i_this = static_cast<dFile_select_c *>(userdata);
+
+            // if closing the window through backing out, return to file select
+            if (!proceedUI) {
+                i_this->backToDataSelectMove();
+            }
+        };
+
+        svc_ui->window_push(mod_ctx, &desc, &windowHandle);
+    }
+
+    // When we hit play in the UI, return true (tells the file select that we can proceed)
+    if (proceedUI) {
+        return true;
+    }
+    return false;
+}
+
+const GamemodeDesc gamemodeDesc = {
+    .gamemodeId = "my-gamemode-id",
+    .fullName = "My Gamemode",
+    .saveName = "my-gamemode-save",
+    .onNewSaveSelectFunction = onNewSaveSelect,
+};
+svc_gamemode->register_gamemode(mod_ctx, &gamemodeDesc);
+
+```
+
 ---
 
 ## Hooking Game Functions
